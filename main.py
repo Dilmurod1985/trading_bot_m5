@@ -1,4 +1,5 @@
 import MetaTrader5 as mt5
+import config.settings
 
 def connect_mt5():
     # Инициализация подключения к MetaTrader 5
