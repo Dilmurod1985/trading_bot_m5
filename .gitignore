@@ -1,2 +1,10 @@
 
+__pycache__/
+*.pyc
+.env
+logs/
 .aider*
+.vscode/
+
+
+
