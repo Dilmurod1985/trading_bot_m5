@@ -98,12 +98,15 @@ class PortfolioManager:
             settings.TIMEFRAME,
         )
 
-        self._log_startup_diagnostics()
         self._install_crash_hook()
 
         if not ensure_mt5_initialized(logger=self.logger):
             self.logger.error("MT5 initialization failed. Exiting.")
             return
+
+        # Diagnostics must run AFTER init/login so account/terminal info is
+        # populated (otherwise balance/version log as None).
+        self._log_startup_diagnostics()
 
         self.monitor.start()
         self._notify_startup()
