@@ -1,0 +1,21 @@
+[Unit]
+Description=MetaTrader 5 Trading Bot (EMA+RSI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/trading_bot_m5
+ExecStart=/opt/trading_bot_m5/.venv/bin/python main.py
+Restart=always
+RestartSec=5
+# Hardened, non-interactive service account recommended:
+# User=tradingbot
+# Group=tradingbot
+StandardOutput=append:/opt/trading_bot_m5/logs/service.out.log
+StandardError=append:/opt/trading_bot_m5/logs/service.err.log
+# Pass environment file with secrets (chmod 600, owned by service user):
+# EnvironmentFile=/opt/trading_bot_m5/.env
+
+[Install]
+WantedBy=multi-user.target
