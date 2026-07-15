@@ -15,12 +15,14 @@ from config.settings import (
     MAGIC_NUMBER,
     SYMBOL,
     MAX_SPREAD,
+    MAX_TOTAL_POSITIONS,
     BREAK_EVEN_POINTS,
     TRAILING_STOP_POINTS,
     LOT,
     STOPLOSS,
     TAKEPROFIT,
     RISK_PERCENT,
+    max_positions_for,
 )
 
 from logger import get_logger
@@ -286,14 +288,18 @@ def close_position(position) -> bool:
     return False
 
 
-def close_position_by_signal(signal: Optional[str]) -> bool:
-    """Close open position(s) for SYMBOL by opposite strategy signal.
+def close_position_by_signal(signal: Optional[str], symbol: Optional[str] = None) -> bool:
+    """Close open position(s) for a symbol by opposite strategy signal.
+
+    All positions are filtered by the bot's MAGIC_NUMBER so manual trades are
+    never touched.
 
     Args:
         signal: "BUY" or "SELL" from strategy.
+        symbol: Trading symbol. Defaults to settings.SYMBOL.
 
     Returns:
-        True if a position was closed successfully, otherwise False.
+        True if at least one opposite position was closed, otherwise False.
     """
 
     logger = get_logger(__name__)
@@ -307,12 +313,15 @@ def close_position_by_signal(signal: Optional[str]) -> bool:
         logger.warning("close_position_by_signal: invalid signal=%s", signal)
         return False
 
-    positions = get_open_positions(symbol=SYMBOL, logger=logger)
+    sym = symbol or SYMBOL
+    positions = get_open_positions(symbol=sym, magic=MAGIC_NUMBER, logger=logger)
     if not positions:
-        logger.info("close_position_by_signal: no open positions for SYMBOL=%s", SYMBOL)
+        logger.info("close_position_by_signal: no open positions for symbol=%s", sym)
         return False
 
-    # Close only positions with opposite direction to the signal.
+    # Close every position with a direction opposite to the signal; keep
+    # positions that already point in the signal direction.
+    closed_any = False
     for pos in positions:
         pos_type = getattr(pos, "type", None)
         if pos_type is None:
@@ -325,20 +334,18 @@ def close_position_by_signal(signal: Optional[str]) -> bool:
         is_buy_pos = int(pos_type) == 0
         is_sell_pos = int(pos_type) == 1
 
-        if is_buy_pos and normalized == "BUY":
-            logger.info(
-                "close_position_by_signal: signal BUY matches BUY position, nothing to do"
-            )
-            return False
-        if is_sell_pos and normalized == "SELL":
-            logger.info(
-                "close_position_by_signal: signal SELL matches SELL position, nothing to do"
-            )
-            return False
+        if is_buy_pos and normalized == "SELL":
+            if close_position(pos):
+                closed_any = True
+        elif is_sell_pos and normalized == "BUY":
+            if close_position(pos):
+                closed_any = True
 
-        return close_position(pos)
-
-    return False
+    if closed_any:
+        logger.info("close_position_by_signal: closed opposite position(s) for symbol=%s signal=%s", sym, normalized)
+    else:
+        logger.info("close_position_by_signal: no opposite positions to close for symbol=%s signal=%s", sym, normalized)
+    return closed_any
 
 
 
@@ -477,17 +484,23 @@ def move_to_break_even(position) -> bool:
     return True
 
 
-def send_market_order(signal: str) -> bool:
+def send_market_order(signal: str, symbol: Optional[str] = None) -> bool:
 
-    """Send a market order based on strategy signal.
+    """Send a market order based on strategy signal for a given symbol.
+
+    Portfolio-aware: respects both the per-symbol maximum
+    (max_positions_for) and the global MAX_TOTAL_POSITIONS cap. All live
+    positions are filtered by the bot's MAGIC_NUMBER so manual trades are
+    ignored.
 
     Requirements:
-    - Before opening check there are no open positions for SYMBOL.
+    - Before opening check the portfolio position limits for the symbol.
     - After successful opening print: Ticket, Price, Volume, SL, TP.
     - All actions must be logged.
 
     Args:
         signal: "BUY" or "SELL".
+        symbol: Trading symbol. Defaults to settings.SYMBOL.
 
     Returns:
         True if order opened successfully, otherwise False.
@@ -499,6 +512,8 @@ def send_market_order(signal: str) -> bool:
     if normalized not in {"BUY", "SELL"}:
         logger.info("send_market_order: invalid/None signal=%s, nothing to do", signal)
         return False
+
+    sym = symbol or SYMBOL
 
     # Preflight: ensure AutoTrading is enabled in the MT5 terminal before
     # attempting to send an order. This turns a cryptic retcode=10027
@@ -518,31 +533,45 @@ def send_market_order(signal: str) -> bool:
         )
         return False
 
-    # Do not open another position for the same SYMBOL.
-    positions = get_open_positions(symbol=SYMBOL, logger=logger)
-    if positions:
+    # Portfolio limit: do not exceed the per-symbol maximum for this symbol.
+    sym_positions = get_open_positions(symbol=sym, magic=MAGIC_NUMBER, logger=logger)
+    sym_max = max_positions_for(sym)
+    if len(sym_positions) >= sym_max:
         logger.info(
-            "send_market_order: position already exists for SYMBOL=%s; not opening a new one",
-            SYMBOL,
+            "send_market_order: symbol=%s already at per-symbol limit (%s/%s); not opening",
+            sym,
+            len(sym_positions),
+            sym_max,
         )
         return False
 
-    tick = mt5.symbol_info_tick(SYMBOL)
+    # Portfolio limit: do not exceed the global total position cap.
+    total_positions = get_open_positions(magic=MAGIC_NUMBER, logger=logger)
+    if len(total_positions) >= MAX_TOTAL_POSITIONS:
+        logger.info(
+            "send_market_order: global position cap reached (%s/%s); not opening for symbol=%s",
+            len(total_positions),
+            MAX_TOTAL_POSITIONS,
+            sym,
+        )
+        return False
+
+    tick = mt5.symbol_info_tick(sym)
     if tick is None:
         last_error = getattr(mt5, "last_error", lambda: None)()
         logger.error(
-            "send_market_order: symbol_info_tick returned None. SYMBOL=%s last_error=%s",
-            SYMBOL,
+            "send_market_order: symbol_info_tick returned None. symbol=%s last_error=%s",
+            sym,
             last_error,
         )
         return False
 
     # Spread filter (in points)
-    info = mt5.symbol_info(SYMBOL)
+    info = mt5.symbol_info(sym)
     if info is None or getattr(info, "point", None) in (None, 0):
         logger.error(
-            "send_market_order: symbol_info returned invalid point for SYMBOL=%s info=%s",
-            SYMBOL,
+            "send_market_order: symbol_info returned invalid point for symbol=%s info=%s",
+            sym,
             info,
         )
         return False
@@ -551,8 +580,8 @@ def send_market_order(signal: str) -> bool:
     spread = (float(tick.ask) - float(tick.bid)) / point
     if spread > MAX_SPREAD:
         logger.info(
-            "send_market_order: spread too high. SYMBOL=%s spread=%s > MAX_SPREAD=%s. Order not opened.",
-            SYMBOL,
+            "send_market_order: spread too high. symbol=%s spread=%s > MAX_SPREAD=%s. Order not opened.",
+            sym,
             spread,
             MAX_SPREAD,
         )
@@ -573,14 +602,14 @@ def send_market_order(signal: str) -> bool:
 
     # Dynamic risk-based position sizing. Falls back to the constant LOT only
     # if the risk calculation cannot produce a usable value.
-    lot = calculate_lot(SYMBOL, STOPLOSS, RISK_PERCENT, logger=logger) or LOT
+    lot = calculate_lot(sym, STOPLOSS, RISK_PERCENT, logger=logger) or LOT
 
     # Resolve a filling mode supported by this symbol (avoids retcode=10030).
     filling = _resolve_filling_mode(info, logger=logger)
 
     request = {
         "action": mt5.TRADE_ACTION_DEAL,
-        "symbol": SYMBOL,
+        "symbol": sym,
         "volume": lot,
         "type": order_type,
         "price": price,

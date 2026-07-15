@@ -85,6 +85,114 @@ def _mt5_is_healthy(symbol: Optional[str] = None) -> bool:
     return True
 
 
+def _timeframe_to_mt5(timeframe: str) -> int:
+    """Convert a project timeframe string to an MT5 timeframe constant."""
+
+    normalized = str(timeframe).strip().upper()
+    mapping = {
+        "M1": getattr(mt5, "TIMEFRAME_M1", None),
+        "M2": getattr(mt5, "TIMEFRAME_M2", None),
+        "M3": getattr(mt5, "TIMEFRAME_M3", None),
+        "M4": getattr(mt5, "TIMEFRAME_M4", None),
+        "M5": getattr(mt5, "TIMEFRAME_M5", None),
+        "M6": getattr(mt5, "TIMEFRAME_M6", None),
+        "M10": getattr(mt5, "TIMEFRAME_M10", None),
+        "M12": getattr(mt5, "TIMEFRAME_M12", None),
+        "M15": getattr(mt5, "TIMEFRAME_M15", None),
+        "M20": getattr(mt5, "TIMEFRAME_M20", None),
+        "M30": getattr(mt5, "TIMEFRAME_M30", None),
+        "H1": getattr(mt5, "TIMEFRAME_H1", None),
+        "H2": getattr(mt5, "TIMEFRAME_H2", None),
+        "H3": getattr(mt5, "TIMEFRAME_H3", None),
+        "H4": getattr(mt5, "TIMEFRAME_H4", None),
+        "H6": getattr(mt5, "TIMEFRAME_H6", None),
+        "H8": getattr(mt5, "TIMEFRAME_H8", None),
+        "H12": getattr(mt5, "TIMEFRAME_H12", None),
+        "D1": getattr(mt5, "TIMEFRAME_D1", None),
+        "W1": getattr(mt5, "TIMEFRAME_W1", None),
+        "MN1": getattr(mt5, "TIMEFRAME_MN1", None),
+    }
+
+    tf = mapping.get(normalized)
+    if tf is None:
+        raise ValueError(f"Unsupported TIMEFRAME={timeframe}")
+    return int(tf)
+
+
+def fetch_last_candles(symbol: str, count: int = 100, logger: Optional[object] = None) -> "pd.DataFrame":
+    """Fetch the last `count` candles for a symbol/timeframe.
+
+    Args:
+        symbol: Trading symbol (e.g. "EURUSD").
+        count: Number of candles to retrieve.
+        logger: Optional logger.
+
+    Returns:
+        A pandas DataFrame with at least a UTC datetime "time" column.
+    """
+
+    import pandas as pd  # lazy import to keep the connector lightweight
+
+    from config import settings
+
+    # Ensure the symbol is available in the terminal market watch.
+    try:
+        mt5.symbol_select(symbol, True)
+    except Exception:  # noqa: BLE001
+        pass
+
+    tf = _timeframe_to_mt5(settings.TIMEFRAME)
+    rates = mt5.copy_rates_from_pos(symbol, tf, 0, count)
+    if rates is None or len(rates) == 0:
+        raise RuntimeError(f"copy_rates_from_pos returned empty result for symbol={symbol}")
+
+    df = pd.DataFrame(rates)
+    if "time" in df.columns:
+        df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    return df
+
+
+def is_symbol_tradable(symbol: str, logger: Optional[object] = None) -> bool:
+    """Return True if `symbol` can be traded right now.
+
+    Checks that the symbol exists, trading is enabled, and live quotes are
+    available (i.e. the market session is open). Automatically selects the
+    symbol into market watch if it is not already visible.
+
+    Args:
+        symbol: Trading symbol (e.g. "EURUSD").
+        logger: Optional logger.
+
+    Returns:
+        True if the symbol is tradable, otherwise False.
+    """
+
+    info = mt5.symbol_info(symbol)
+    if info is None:
+        if logger:
+            logger.warning("is_symbol_tradable: symbol_info returned None for %s", symbol)
+        return False
+
+    # trade_mode: 0=DISABLED, 1=LONG_ONLY, 2=SHORT_ONLY, 3=FULL.
+    if int(getattr(info, "trade_mode", 3) or 3) == 0:
+        if logger:
+            logger.warning("is_symbol_tradable: trading disabled for %s", symbol)
+        return False
+
+    try:
+        mt5.symbol_select(symbol, True)
+    except Exception:  # noqa: BLE001
+        pass
+
+    tick = mt5.symbol_info_tick(symbol)
+    if tick is None:
+        if logger:
+            logger.warning("is_symbol_tradable: no quotes for %s (market closed?)", symbol)
+        return False
+
+    return True
+
+
 def reconnect_mt5(
     logger: Optional[object] = None,
     max_retries: int = 5,
