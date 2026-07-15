@@ -77,10 +77,11 @@ class PortfolioManager:
         self.monitor = HealthMonitor()
         self.cycle_sleep_seconds = 5
 
-        # Per-symbol in-memory state (anti-duplicate + new-bar detection).
-        self._last_signal: Dict[str, Optional[str]] = {s: None for s in self.symbols}
-        self._last_signal_bar_ts: Dict[str, Optional[int]] = {s: None for s in self.symbols}
-        self._last_bar_ts: Dict[str, Optional[int]] = {s: None for s in self.symbols}
+        # Per-symbol in-memory state: only the last processed bar timestamp is
+        # tracked. Signal/entry logic runs exactly once per candle; this single
+        # marker replaces the old separate anti-duplicate + new-bar state and
+        # cannot "stick" after a position closes.
+        self._last_processed_bar: Dict[str, Optional[int]] = {s: None for s in self.symbols}
 
         # Daily-report bookkeeping.
         self._last_report_day: Optional[str] = None
@@ -193,12 +194,14 @@ class PortfolioManager:
         for pos in positions:
             self._manage_position(pos)
 
-        # Signal-based entry/exit runs only once per new candle.
-        if not self._is_new_bar(symbol, df):
+        # Signal-based entry/exit runs exactly once per new candle. A single
+        # per-symbol marker prevents both duplicate processing of the same bar
+        # and "sticking" after a position closes (no separate signal memory).
+        bar_ts = int(_extract_last_candle_time(df).timestamp())
+        if self._last_processed_bar.get(symbol) == bar_ts:
             self.logger.info("%s: no new bar yet; skipping signal/entry logic", symbol)
             return
-
-        bar_ts = int(_extract_last_candle_time(df).timestamp())
+        self._last_processed_bar[symbol] = bar_ts
 
         # Calculate indicators.
         if calculate_indicators is not None:
@@ -224,20 +227,6 @@ class PortfolioManager:
         if normalized not in {"BUY", "SELL"}:
             return
 
-        # Anti-duplicate: skip if the same signal was already processed for this
-        # exact bar (avoids re-sending the same order within one candle).
-        if (
-            self._last_signal_bar_ts.get(symbol) == bar_ts
-            and self._last_signal.get(symbol) == normalized
-        ):
-            self.logger.info(
-                "%s anti-duplicate: signal=%s already processed for bar_ts=%s; skipping",
-                symbol,
-                normalized,
-                bar_ts,
-            )
-            return
-
         # Close opposite positions for this symbol according to the signal.
         if close_position_by_signal is not None:
             try:
@@ -257,8 +246,6 @@ class PortfolioManager:
 
             if opened:
                 self.logger.info("%s opened market position: %s", symbol, normalized)
-                self._last_signal[symbol] = normalized
-                self._last_signal_bar_ts[symbol] = bar_ts
                 self._record_open(symbol, normalized)
             else:
                 self.logger.info(
@@ -266,21 +253,6 @@ class PortfolioManager:
                 )
         else:
             self.logger.error("send_market_order is not available")
-
-    def _is_new_bar(self, symbol: str, df) -> bool:
-        """Return True only once per new candle for the given symbol."""
-
-        last_dt = _extract_last_candle_time(df)
-        last_ts = int(last_dt.timestamp())
-
-        prev = self._last_bar_ts.get(symbol)
-        if prev is None:
-            self._last_bar_ts[symbol] = last_ts
-            return True
-        if last_ts == prev:
-            return False
-        self._last_bar_ts[symbol] = last_ts
-        return True
 
     def _manage_position(self, position) -> None:
         """Apply break-even and trailing-stop management to a single position."""
